@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,69 +10,47 @@ if [ ! -f main.py ]; then
     exit 1
 fi
 
-command -v python >/dev/null 2>&1 || { echo "[!] Run: pkg install python -y"; exit 1; }
+command -v python3 >/dev/null 2>&1 || { echo "[!] Run: sudo apt install python3 python3-pip -y"; exit 1; }
 
 # ─────────────────────────────────────────────────────────────
-# cloudflared: verify binary actually runs; if not, build from source
+# cloudflared: Download prebuilt for Linux, build for Termux
 # ─────────────────────────────────────────────────────────────
 CF="$HOME/.local/bin/cloudflared"
 mkdir -p "$HOME/.local/bin"
 export PATH="$HOME/.local/bin:$PATH"
 
-need_build=0
-if [ ! -x "$CF" ]; then
-    echo "[*] cloudflared missing."
-    need_build=1
-elif ! "$CF" --version >/dev/null 2>&1; then
-    echo "[!] cloudflared exists but won't execute (non-PIE on Android)."
-    need_build=1
-fi
-
-if [ "$need_build" = "1" ]; then
-    echo "[*] Building cloudflared from source (first time: 5-15 min)..."
-
-    if ! command -v go >/dev/null 2>&1; then
-        echo "[*] Installing golang..."
-        pkg install golang -y
-    fi
-
-    export GOPATH="$HOME/go"
-    export PATH="$PATH:$GOPATH/bin"
-    export GOFLAGS="-buildmode=pie"
-    export GOTOOLCHAIN=local      # stop Go from trying to download 1.27.2
-
-    # pin to a tag that compiles with Termux's Go 1.26.x
-    VERSIONS=(
-        "v2025.2.1"
-        "v2025.1.0"
-        "v2024.12.2"
-        "v2024.10.0"
-    )
-
-    built=0
-    for v in "${VERSIONS[@]}"; do
-        echo "[*] Trying cloudflared@$v ..."
-        if go install "github.com/cloudflare/cloudflared/cmd/cloudflared@$v" 2>&1; then
-            if "$GOPATH/bin/cloudflared" --version >/dev/null 2>&1; then
-                echo "[*] Built OK with $v"
-                built=1
-                break
-            fi
+if [ ! -x "$CF" ] || ! "$CF" --version >/dev/null 2>&1; then
+    echo "[*] cloudflared missing or broken. Installing..."
+    
+    if [[ "$OSTYPE" == "linux-android"* ]]; then
+        # TERMUX (Android) - needs build from source for PIE
+        echo "[*] Detected Termux. Building from source..."
+        if ! command -v go >/dev/null 2>&1; then
+            pkg install golang -y
         fi
-        echo "[!] $v failed, trying next..."
-    done
-
-    if [ "$built" != "1" ]; then
-        echo "[!] All pinned versions failed to build."
-        echo "[!] Paste the last error to Fishik."
-        exit 1
+        export GOPATH="$HOME/go"
+        export PATH="$PATH:$GOPATH/bin"
+        export GOFLAGS="-buildmode=pie"
+        export GOTOOLCHAIN=local
+        go install github.com/cloudflare/cloudflared/cmd/cloudflared@v2024.12.2
+        cp "$GOPATH/bin/cloudflared" "$CF"
+    else
+        # LINUX VPS - just download the binary
+        echo "[*] Detected Linux. Downloading prebuilt binary..."
+        ARCH=$(uname -m)
+        if [ "$ARCH" = "x86_64" ]; then
+            curl -L -s -o "$CF" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+        elif [ "$ARCH" = "aarch64" ]; then
+            curl -L -s -o "$CF" https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64
+        else
+            echo "[!] Unsupported arch: $ARCH"
+            exit 1
+        fi
+        chmod +x "$CF"
     fi
-
-    cp "$GOPATH/bin/cloudflared" "$CF"
-    chmod +x "$CF"
 
     if ! "$CF" --version >/dev/null 2>&1; then
-        echo "[!] Built binary still won't execute on this Android."
+        echo "[!] cloudflared installation failed."
         exit 1
     fi
     echo "[*] cloudflared ready: $($CF --version)"
@@ -87,4 +65,4 @@ echo "[*] Checking Python deps..."
 pip install --quiet --upgrade python-telegram-bot flask requests Pillow
 
 echo "[*] Starting bot..."
-exec python main.py
+exec python3 main.py
