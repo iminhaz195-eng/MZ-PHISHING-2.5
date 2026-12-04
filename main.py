@@ -55,7 +55,7 @@ log = logging.getLogger("mzbot")
 # CONFIG
 # ═══════════════════════════════════════════════════════════════════
 
-BOT_TOKEN      = "8635417980:AAGjqoJ2lH-5nAaG8okwrICJJ_lL07r7FN8"  # ⚠️ ROTATE
+BOT_TOKEN      = "8635417980:AAGrQozZOmfa2H3vFZgYUGibeO3vn1X4yuw"  # ⚠️ ROTATE
 PORT_START     = 8080
 TUNNEL_WAIT    = 120
 SESSION_KEY    = hashlib.md5(BOT_TOKEN.encode()).hexdigest()[:16]
